@@ -985,3 +985,48 @@ fn test_spawn_dedicated_detached_child_runs_after_root_completes() {
 // The production smoke test for `spawn_dedicated` lives in the `gpui` crate
 // alongside `PlatformScheduler`, which is the real production implementation
 // of the `Scheduler` trait. See `crates/gpui/src/platform_scheduler.rs`.
+
+/// A wake from another thread schedules its task under `state` and then
+/// `rng`, while `block_with_timeout` on the scheduler thread draws its tick
+/// budget; if the two take the locks in opposite orders, both threads hang.
+#[test]
+fn test_block_with_timeout_races_a_wake_from_another_thread() {
+    const WAKES: usize = 100_000;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig {
+            allow_parking: true,
+            ..Default::default()
+        }));
+        let latest_waker = Arc::new(parking_lot::Mutex::new(None::<Waker>));
+        scheduler
+            .foreground()
+            .spawn({
+                let latest_waker = latest_waker.clone();
+                future::poll_fn(move |cx| {
+                    *latest_waker.lock() = Some(cx.waker().clone());
+                    Poll::<()>::Pending
+                })
+            })
+            .detach();
+        scheduler.run();
+        let waker = latest_waker.lock().clone().expect("the task ran once");
+        let waking = std::thread::spawn(move || {
+            for _ in 0..WAKES {
+                waker.wake_by_ref();
+            }
+        });
+        while !waking.is_finished() {
+            scheduler
+                .foreground()
+                .block_with_timeout(Duration::from_millis(1), future::pending::<()>())
+                .ok();
+            scheduler.run();
+        }
+        waking.join().unwrap();
+        done_tx.send(()).unwrap();
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("block_with_timeout deadlocked against a wake from another thread");
+}
