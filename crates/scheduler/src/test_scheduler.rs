@@ -36,6 +36,9 @@ pub struct TestScheduler {
     rng: Arc<Mutex<StdRng>>,
     state: Arc<Mutex<SchedulerState>>,
     thread: Thread,
+    /// Test-only yield point of `block_until`, between its `state` and `rng` lock takes.
+    #[cfg(test)]
+    pub(crate) between_block_locks: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl TestScheduler {
@@ -111,6 +114,13 @@ impl TestScheduler {
         let waker = unsafe { Waker::new(Box::into_raw(waker) as *const (), &WAKER_VTABLE) };
         let max_ticks = if timeout.is_some() {
             let timeout_ticks = self.state.lock().timeout_ticks.clone();
+            #[cfg(test)]
+            {
+                let hook = self.between_block_locks.lock().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             self.rng.lock().random_range(timeout_ticks)
         } else {
             usize::MAX
@@ -179,6 +189,8 @@ impl TestScheduler {
             })),
             clock: Arc::new(TestClock::new()),
             thread: thread::current(),
+            #[cfg(test)]
+            between_block_locks: Mutex::new(None),
         }
     }
 

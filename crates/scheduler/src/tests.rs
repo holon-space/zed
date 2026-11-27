@@ -991,42 +991,43 @@ fn test_spawn_dedicated_detached_child_runs_after_root_completes() {
 /// budget; if the two take the locks in opposite orders, both threads hang.
 #[test]
 fn test_block_with_timeout_races_a_wake_from_another_thread() {
-    const WAKES: usize = 100_000;
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig {
-            allow_parking: true,
-            ..Default::default()
-        }));
-        let latest_waker = Arc::new(parking_lot::Mutex::new(None::<Waker>));
-        scheduler
-            .foreground()
-            .spawn({
-                let latest_waker = latest_waker.clone();
-                future::poll_fn(move |cx| {
-                    *latest_waker.lock() = Some(cx.waker().clone());
-                    Poll::<()>::Pending
-                })
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig {
+        allow_parking: true,
+        ..Default::default()
+    }));
+    let latest_waker = Arc::new(parking_lot::Mutex::new(None::<Waker>));
+    scheduler
+        .foreground()
+        .spawn({
+            let latest_waker = latest_waker.clone();
+            future::poll_fn(move |cx| {
+                *latest_waker.lock() = Some(cx.waker().clone());
+                Poll::<()>::Pending
             })
-            .detach();
-        scheduler.run();
-        let waker = latest_waker.lock().clone().expect("the task ran once");
-        let waking = std::thread::spawn(move || {
-            for _ in 0..WAKES {
-                waker.wake_by_ref();
-            }
+        })
+        .detach();
+    scheduler.run();
+    let waker = latest_waker.lock().clone().expect("the task ran once");
+
+    // At the yield point between the two lock takes, a wake from another
+    // thread (`schedule_local`: `state`, then `rng`) must be able to finish.
+    // Under the old order `rng` is held there, so the wake never finishes.
+    let waker = parking_lot::Mutex::new(Some(waker));
+    *scheduler.between_block_locks.lock() = Some(Arc::new(move || {
+        let Some(waker) = waker.lock().take() else {
+            return;
+        };
+        let (woken_tx, woken_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            waker.wake_by_ref();
+            woken_tx.send(()).ok();
         });
-        while !waking.is_finished() {
-            scheduler
-                .foreground()
-                .block_with_timeout(Duration::from_millis(1), future::pending::<()>())
-                .ok();
-            scheduler.run();
-        }
-        waking.join().unwrap();
-        done_tx.send(()).unwrap();
-    });
-    done_rx
-        .recv_timeout(Duration::from_secs(60))
-        .expect("block_with_timeout deadlocked against a wake from another thread");
+        woken_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("block_with_timeout deadlocked against a wake from another thread");
+    }));
+    scheduler
+        .foreground()
+        .block_with_timeout(Duration::from_millis(1), future::pending::<()>())
+        .ok();
 }
